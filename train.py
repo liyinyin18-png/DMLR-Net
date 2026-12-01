@@ -159,7 +159,7 @@ def run(args, config, device, rank, world_size):
     best_dice = None
     for epoch in range(epochs):
         network.train()
-        model.set_polish_enabled(epoch >= options["polish_start_epoch"])
+        model.set_lapis_enabled(epoch >= options["lapis_start_epoch"])
         if sampler is not None:
             sampler.set_epoch(epoch)
         loss_total = torch.zeros(2, dtype=torch.float64, device=device)
@@ -169,11 +169,10 @@ def run(args, config, device, rank, world_size):
             masks = masks.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             activations.clear()
-            output = network(images)
-            coarse = model.get_aux_outputs()["base_logits"]
-            if model.polish_active:
+            output, coarse, _ = network(images, return_aux=True)
+            if model.lapis_active:
                 loss = options["base_loss_alpha"] * criterion(coarse, masks)
-                loss = loss + options["polish_loss_alpha"] * criterion(output, masks)
+                loss = loss + options["lapis_loss_alpha"] * criterion(output, masks)
             else:
                 loss = criterion(output, masks)
             for target in cam_targets:
@@ -194,7 +193,7 @@ def run(args, config, device, rank, world_size):
         activations.clear()
         if rank == 0:
             print(
-                f"Epoch {epoch + 1}/{epochs} | LAPIS={model.polish_active} "
+                f"Epoch {epoch + 1}/{epochs} | LAPIS={model.lapis_active} "
                 f"| loss={loss_total[0].item() / loss_total[1].item():.5f} "
                 f"| val Dice={dice:.4f} | val IoU={iou:.4f}", flush=True
             )
@@ -204,7 +203,7 @@ def run(args, config, device, rank, world_size):
                 temporary = checkpoint.with_suffix(".tmp")
                 torch.save(
                     {"model_state": model.state_dict(), "epoch": epoch + 1, "fold": args.fold,
-                     "val_dice": dice, "lapis_active": model.polish_active},
+                     "val_dice": dice, "lapis_active": model.lapis_active},
                     temporary,
                 )
                 temporary.replace(checkpoint)

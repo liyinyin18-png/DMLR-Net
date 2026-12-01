@@ -44,7 +44,7 @@ def main():
         torch.set_num_threads(min(torch.get_num_threads(), 8))
     model = build_model(config, device).eval()
     lapis_active = load_weights(model, args.checkpoint)
-    model.set_polish_enabled(lapis_active and not args.coarse_only)
+    model.set_lapis_enabled(lapis_active and not args.coarse_only)
 
     channels = config["model"]["in_channels"]
     model_size = tuple(config["data"]["image_size"])
@@ -73,14 +73,11 @@ def main():
             activations.clear()
 
             with torch.set_grad_enabled(args.cam):
-                prediction = model(image)
-                auxiliary = model.get_aux_outputs()
-                coarse = auxiliary["base_logits"]
+                prediction, coarse, boxes_by_image = model(image, return_aux=True)
                 save_mask(destination / "coarse_mask.png", coarse)
-                if model.polish_active:
+                if model.lapis_active:
                     save_mask(destination / "refined_mask.png", prediction)
-                    boxes = auxiliary["instance_boxes"][0].detach().cpu().to(torch.int64).tolist()
-                    metadata = {"box_order": ["y0", "x0", "y1", "x1"], "boxes": boxes}
+                    metadata = {"box_order": ["y0", "x0", "y1", "x1"], "boxes": boxes_by_image[0]}
                     (destination / "rois.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
                 for layer, activation in activations.items():

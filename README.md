@@ -50,8 +50,9 @@ The shared configuration uses 256 × 256 RGB inputs and a per-process batch size
 
 | Path | Contents |
 | --- | --- |
-| `nets/` | Global segmentation backbone, attention blocks, and LAPIS |
-| `maskpolish/` | Network wrapper connecting the backbone and LAPIS |
+| `nets/dmlr_net.py` | DMLR-Net model combining the backbone and LAPIS |
+| `nets/lapis.py` | Predicted ROI extraction, shared-feature refinement, and logit stitching |
+| `nets/DUnet.py`, `nets/blocks/` | Global segmentation backbone and attention blocks |
 | `configs/` | Model and training settings |
 | `data/` | Paired image/mask loading and preprocessing |
 | `training/` | Segmentation and Dual-CAM loss functions |

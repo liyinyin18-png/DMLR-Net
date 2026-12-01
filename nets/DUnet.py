@@ -369,11 +369,11 @@ class DUNet(nn.Module):
         self.up4 = Up(channels * 2, channels, bilinear)
         self.outc = nn.Conv2d(channels, num_classes, kernel_size=1)
 
-    def forward_with_mask_polish_features(
+    def forward_with_features(
         self,
         x: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Return logits plus the detail and final decoder features for FGLR."""
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Return logits, shallow features, and final decoder features for LAPIS."""
         x1 = self.inc(x)
         x2 = self.down1(x1)
         x3 = self.down2(x2)
@@ -383,10 +383,10 @@ class DUNet(nn.Module):
         x = self.up2(x, x3)
         x = self.up3(x, x2)
         dec_out = self.up4(x, x1)
-        return self.outc(dec_out), [x1, dec_out]
+        return self.outc(dec_out), (x1, dec_out)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits, _ = self.forward_with_mask_polish_features(x)
+        logits, _ = self.forward_with_features(x)
         return logits
 
 
