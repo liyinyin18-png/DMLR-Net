@@ -9,9 +9,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .blocks.mbam import MBAM
-from .blocks.cbam import CBAM
-from .blocks.seblock import SEBlock
-from .blocks.coord_attention import CoordinateAttention
 
 
 def group_norm(num_channels: int, max_groups: int = 8) -> nn.GroupNorm:
@@ -289,27 +286,17 @@ class DUNet(nn.Module):
         channels = int(base_channels)
         if channels <= 0:
             raise ValueError(f"base_channels must be positive, got {base_channels}.")
-        attention_type = str(context_attention_type).lower()
-        if attention_type not in {"mbam", "se", "cbam", "ca"}:
-            raise ValueError(
-                f"Unknown context_attention_type={context_attention_type!r}; "
-                "use 'mbam', 'se', 'cbam', or 'ca'."
-            )
+        if context_attention_type.lower() != "mbam":
+            raise ValueError("DMLR-Net uses MBAM at its attention stages.")
 
-        def make_context_attention(num_channels: int) -> nn.Module:
-            if attention_type == "mbam":
-                return MBAM(
-                    channels=num_channels,
-                    d_state=mbam_d_state,
-                    d_conv=mbam_d_conv,
-                    expand=mbam_expand,
-                    mamba_impl=mamba_impl,
-                )
-            if attention_type == "se":
-                return SEBlock(channels=num_channels)
-            if attention_type == "cbam":
-                return CBAM(channels=num_channels)
-            return CoordinateAttention(channels=num_channels)
+        def make_mbam(num_channels: int) -> MBAM:
+            return MBAM(
+                channels=num_channels,
+                d_state=mbam_d_state,
+                d_conv=mbam_d_conv,
+                expand=mbam_expand,
+                mamba_impl=mamba_impl,
+            )
 
         factor = 2 if bilinear else 1
         self.inc = DoubleConv(in_channels, channels)
@@ -324,10 +311,8 @@ class DUNet(nn.Module):
             )
         else:
             self.down3 = Down(channels * 4, channels * 8)
-        # Keep the historical attribute name so existing MBAM checkpoints retain
-        # their state-dict keys; the module may now be SEBlock or CBAM.
         self.encoder_context_mbam = (
-            make_context_attention(channels * 8) if use_encoder_mbam else nn.Identity()
+            make_mbam(channels * 8) if use_encoder_mbam else nn.Identity()
         )
         bottleneck_type = str(bottleneck_type).lower()
         if bottleneck_type == "standard":
@@ -361,7 +346,7 @@ class DUNet(nn.Module):
         else:
             self.up1 = Up(channels * 16, channels * 8 // factor, bilinear)
         self.decoder_context_mbam = (
-            make_context_attention(channels * 8 // factor)
+            make_mbam(channels * 8 // factor)
             if use_decoder_mbam else nn.Identity()
         )
         self.up2 = Up(channels * 8, channels * 4 // factor, bilinear)

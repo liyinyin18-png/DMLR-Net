@@ -5,9 +5,6 @@ from typing import Tuple, Union
 import torch
 import torch.nn as nn
 
-from .cbam import SpatialAttention
-
-
 def _make_mamba(implementation, **kwargs):
     if implementation is None:
         try:
@@ -19,7 +16,7 @@ def _make_mamba(implementation, **kwargs):
 
 
 class MambaChannelAttention(nn.Module):
-    """CBAM-style channel attention with a minimal Mamba branch.
+    """Mamba channel attention from paired average and maximum descriptors.
 
     The pooled descriptor keeps its native 2D form: [avg, max]. These two
     statistics are fed directly to Mamba, relying on Mamba's own internal
@@ -64,6 +61,21 @@ class MambaChannelAttention(nn.Module):
         return self.gate(attn)
 
 
+class _SpatialGate(nn.Module):
+    """Project channel-average and channel-maximum maps to a spatial gate."""
+
+    def __init__(self, kernel_size: int):
+        super().__init__()
+        if kernel_size not in (3, 7):
+            raise ValueError("The spatial gate expects a 3x3 or 7x7 kernel.")
+        self.proj = nn.Conv2d(2, 1, kernel_size, padding=kernel_size // 2, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        average = x.mean(dim=1, keepdim=True)
+        maximum = x.max(dim=1, keepdim=True).values
+        return self.proj(torch.cat([average, maximum], dim=1)).sigmoid()
+
+
 class MBAM(nn.Module):
     """Attention block with Mamba channel attention and standard spatial attention."""
 
@@ -86,7 +98,7 @@ class MBAM(nn.Module):
             expand=expand,
             mamba_impl=mamba_impl,
         )
-        self.spatial_attn = SpatialAttention(kernel_size=spatial_kernel_size)
+        self.spatial_attn = _SpatialGate(spatial_kernel_size)
 
     def forward(
         self,
