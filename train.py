@@ -1,6 +1,7 @@
 """Train DMLR-Net on one cross-validation fold."""
 
 import argparse
+import math
 import os
 import random
 import sys
@@ -10,14 +11,12 @@ import cv2
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler, Subset, get_worker_info
 
-from data.pairs import SegmentationPairs, paired_fold
-from data.transforms import get_train_transforms, get_val_transforms
+from data.pairs import fold_loaders
 from nets.build import build_model, read_config, resolve_device
-from training.cam_loss import CAMLoss
-from training.loss import DiceCELoss
+from nets.dual_cam import dual_cam_maps
 
 
 def parse_args():
@@ -36,79 +35,45 @@ def parse_args():
     return parser.parse_args()
 
 
-def seed_worker(worker_id):
-    worker_seed = torch.initial_seed() % (2 ** 32)
-    random.seed(worker_seed)
-    np.random.seed(worker_seed)
-    torch.manual_seed(worker_seed)
-    cv2.setNumThreads(0)
-    dataset = get_worker_info().dataset
-    if isinstance(dataset, Subset):
-        dataset = dataset.dataset
-    dataset.transforms.set_random_seed(worker_seed)
+def soft_dice_loss(prediction, target, eps=1e-5):
+    dims = (-2, -1)
+    overlap = (prediction * target).sum(dims)
+    total = prediction.sum(dims) + target.sum(dims)
+    return 1 - ((2 * overlap + eps) / (total + eps)).mean()
 
 
-def make_loaders(args, config, device, rank, world_size):
-    data = config["data"]
-    options = config["training"]
-    seed = options["seed"]
-    channels = config["model"]["in_channels"]
-    train_pairs, val_pairs = paired_fold(
-        args.data_root / args.image_dir, args.data_root / args.mask_dir, args.splits, args.fold
-    )
-    train_data = SegmentationPairs(
-        train_pairs, get_train_transforms(data["image_size"], channels, seed + rank * 1000 + 11), channels
-    )
-    val_data = SegmentationPairs(val_pairs, get_val_transforms(data["image_size"], channels), channels)
-    sampler = None
-    if world_size > 1:
-        if len(train_data) < world_size:
-            raise ValueError("The training split must contain at least one sample per process.")
-        sampler = DistributedSampler(train_data, world_size, rank, seed=seed, drop_last=True)
-        val_data = Subset(val_data, range(rank, len(val_data), world_size))
-
-    workers = data["num_workers"] if args.workers is None else args.workers
-    batch_size = options["batch_size"] if args.batch_size is None else args.batch_size
-    loader_options = {
-        "batch_size": batch_size,
-        "num_workers": workers,
-        "pin_memory": device.type == "cuda",
-        "persistent_workers": workers > 0,
-        "worker_init_fn": seed_worker,
-    }
-    train_loader = DataLoader(
-        train_data, shuffle=sampler is None, sampler=sampler,
-        generator=torch.Generator().manual_seed(seed + rank * 1000 + 101), **loader_options
-    )
-    val_loader = DataLoader(
-        val_data, generator=torch.Generator().manual_seed(seed + rank * 1000 + 202), **loader_options
-    )
-    return train_loader, val_loader, sampler
+def segmentation_loss(logits, masks, ce_weight):
+    logits = logits.float()
+    dice = soft_dice_loss(logits.softmax(dim=1)[:, 1], masks.float())
+    return (1 - ce_weight) * dice + ce_weight * F.cross_entropy(logits, masks)
 
 
-def validation_scores(model, loader, device, world_size):
+def cam_mask_loss(heatmap, target, eps):
+    dice = soft_dice_loss(heatmap.clamp(0, 1), target, eps)
+    bce = F.binary_cross_entropy(heatmap.clamp(eps, 1 - eps), target)
+    return 0.5 * (dice + bce)
+
+
+@torch.no_grad()
+def validate(model, loader, device):
     model.eval()
     totals = torch.zeros(3, dtype=torch.float64, device=device)
-    with torch.no_grad():
-        for images, masks in loader:
-            predicted = model(images.to(device, non_blocking=True)).argmax(dim=1) > 0
-            actual = masks.to(device, non_blocking=True) > 0
-            intersection = (predicted & actual).flatten(1).sum(dim=1)
-            union = (predicted | actual).flatten(1).sum(dim=1)
-            # Match the paper's foreground metrics by skipping empty/empty pairs.
-            nonempty = union > 0
-            intersection = intersection[nonempty].double()
-            union = union[nonempty].double()
-            totals[0] += ((2 * intersection + 1e-5) / (intersection + union + 1e-5)).sum()
-            totals[1] += ((intersection + 1e-5) / (union + 1e-5)).sum()
-            totals[2] += nonempty.sum()
-    if world_size > 1:
+    for images, masks in loader:
+        prediction = model(images.to(device)).argmax(dim=1).bool()
+        target = masks.to(device).bool()
+        overlap = (prediction & target).sum((-2, -1))
+        union = (prediction | target).sum((-2, -1))
+        nonempty = union > 0
+        overlap, union = overlap[nonempty].double(), union[nonempty].double()
+        totals[0] += ((2 * overlap + 1e-5) / (overlap + union + 1e-5)).sum()
+        totals[1] += ((overlap + 1e-5) / (union + 1e-5)).sum()
+        totals[2] += nonempty.sum()
+    if dist.is_initialized():
         dist.all_reduce(totals)
-    sample_count = totals[2].item()
-    return (totals[:2] / sample_count).tolist() if sample_count else (float("nan"), float("nan"))
+    return (totals[:2] / totals[2]).tolist()
 
 
-def run(args, config, device, rank, world_size):
+def train(args, config, device, rank, world_size):
     options = config["training"]
     epochs = options["num_epochs"] if args.epochs is None else args.epochs
     if epochs < 1:
@@ -121,16 +86,11 @@ def run(args, config, device, rank, world_size):
     if device.type == "cpu":
         torch.set_num_threads(min(torch.get_num_threads(), 8))
 
-    train_loader, val_loader, sampler = make_loaders(args, config, device, rank, world_size)
+    train_loader, val_loader, sampler = fold_loaders(args, config, device, rank, world_size)
     model = build_model(config, device)
-    network = model
-    if world_size > 1:
-        network = DistributedDataParallel(
-            model, device_ids=[device.index] if device.type == "cuda" else None
-        )
+    network = DistributedDataParallel(model, device_ids=[device.index]) if world_size > 1 else model
     optimizer = torch.optim.AdamW(
-        network.parameters(), lr=options["initial_lr"], weight_decay=options["weight_decay"],
-        eps=1e-5, betas=(0.9, 0.999)
+        model.parameters(), lr=options["initial_lr"], weight_decay=options["weight_decay"], eps=1e-5
     )
     warmup_epochs = options["warmup_epochs"]
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -144,8 +104,8 @@ def run(args, config, device, rank, world_size):
             optimizer, schedulers=[warmup, scheduler], milestones=[warmup_epochs]
         )
 
-    criterion = DiceCELoss(ce_weight=options["loss_ce_weight"])
-    cam = CAMLoss(smooth=options["cam_eps"], foreground_channel=options["cam_foreground_channel"])
+    ce_weight = options["loss_ce_weight"]
+    cam_eps = options["cam_eps"]
     cam_targets = options["cam_targets"] if options["cam_total_alpha"] else []
     activations = {}
     for target in cam_targets:
@@ -171,13 +131,17 @@ def run(args, config, device, rank, world_size):
             activations.clear()
             output, coarse, _ = network(images, return_aux=True)
             if model.lapis_active:
-                loss = options["base_loss_alpha"] * criterion(coarse, masks)
-                loss = loss + options["lapis_loss_alpha"] * criterion(output, masks)
+                loss = options["base_loss_alpha"] * segmentation_loss(coarse, masks, ce_weight)
+                loss = loss + options["lapis_loss_alpha"] * segmentation_loss(output, masks, ce_weight)
             else:
-                loss = criterion(output, masks)
+                loss = segmentation_loss(output, masks, ce_weight)
             for target in cam_targets:
-                grad, layer = cam.dual_cam_loss(activations[target["layer"]], coarse, masks)
-                branch_loss = options["cam_grad_weight"] * grad + options["cam_layer_weight"] * layer
+                grad, layer = dual_cam_maps(
+                    activations[target["layer"]], coarse, options["cam_foreground_channel"], cam_eps
+                )
+                reference = F.interpolate(masks[:, None].float(), size=grad.shape[-2:], mode="area")
+                branch_loss = options["cam_grad_weight"] * cam_mask_loss(grad, reference, cam_eps)
+                branch_loss = branch_loss + options["cam_layer_weight"] * cam_mask_loss(layer, reference, cam_eps)
                 loss = loss + options["cam_total_alpha"] * target["weight"] * branch_loss
 
             loss.backward()
@@ -189,7 +153,7 @@ def run(args, config, device, rank, world_size):
         activations.clear()
         if world_size > 1:
             dist.all_reduce(loss_total)
-        dice, iou = validation_scores(model, val_loader, device, world_size)
+        dice, iou = validate(model, val_loader, device)
         activations.clear()
         if rank == 0:
             print(
@@ -197,7 +161,7 @@ def run(args, config, device, rank, world_size):
                 f"| loss={loss_total[0].item() / loss_total[1].item():.5f} "
                 f"| val Dice={dice:.4f} | val IoU={iou:.4f}", flush=True
             )
-            if np.isfinite(dice) and (best_dice is None or dice - best_dice > options["min_delta"]):
+            if math.isfinite(dice) and (best_dice is None or dice - best_dice > options["min_delta"]):
                 best_dice = dice
                 checkpoint = args.output_dir / "checkpoint_best.pth"
                 temporary = checkpoint.with_suffix(".tmp")
@@ -234,7 +198,7 @@ def main():
             dist.barrier()
         if rank == 0:
             args.output_dir.mkdir(parents=True, exist_ok=False)
-        run(args, config, device, rank, world_size)
+        train(args, config, device, rank, world_size)
     finally:
         if world_size > 1:
             dist.destroy_process_group()

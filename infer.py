@@ -7,12 +7,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from data.pairs import image_files, read_image
 from data.transforms import get_val_transforms
 from nets.build import build_model, load_weights, read_config, resolve_device
-from training.cam_loss import CAMLoss
-from training.loss import resize_cam
+from nets.dual_cam import dual_cam_maps
 
 
 def save_png(path, pixels):
@@ -53,12 +53,10 @@ def main():
     if not paths or len({path.stem for path in paths}) != len(paths):
         parser.error("The input must contain images with unique file stems.")
 
-    cam = None
     activations = {}
     handles = []
+    options = config["training"]
     if args.cam:
-        options = config["training"]
-        cam = CAMLoss(smooth=options["cam_eps"], foreground_channel=options["cam_foreground_channel"])
         for target in options["cam_targets"]:
             layer = target["layer"]
             handles.append(model.get_submodule(layer).register_forward_hook(
@@ -82,9 +80,11 @@ def main():
 
                 for layer, activation in activations.items():
                     scale_name = layer.split(".")[-2]
-                    maps = cam.dual_cam_heatmaps(activation, coarse)
+                    maps = dual_cam_maps(
+                        activation, coarse, options["cam_foreground_channel"], options["cam_eps"]
+                    )
                     for method, response in zip(("gradcam", "layercam"), maps, strict=True):
-                        scaled = resize_cam(response, model_size)[0, 0]
+                        scaled = F.interpolate(response, size=model_size, mode="bilinear", align_corners=False)[0, 0]
                         pixels = scaled.detach().mul(255).round().cpu().numpy().astype(np.uint8)
                         save_png(destination / f"{scale_name}_{method}.png", pixels)
             print(f"{path.name} -> {destination}")

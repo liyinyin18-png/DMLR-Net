@@ -5,7 +5,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from torch.utils.data import Dataset
+import torch
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset, get_worker_info
+
+from .transforms import get_train_transforms, get_val_transforms
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
@@ -74,3 +77,41 @@ class SegmentationPairs(Dataset):
         mask = read_image(mask_path, 1)[..., 0] > 0
         sample = self.transforms(image=image, mask=mask.astype(np.uint8))
         return sample["image"], sample["mask"].long()
+
+
+def _seed_worker(_worker_id):
+    cv2.setNumThreads(0)
+    dataset = get_worker_info().dataset
+    if isinstance(dataset, Subset):
+        dataset = dataset.dataset
+    # Albumentations has its own RNG, independent of PyTorch's worker RNG.
+    seed = torch.initial_seed() % (2 ** 32)
+    torch.manual_seed(seed)
+    dataset.transforms.set_random_seed(seed)
+
+
+def fold_loaders(args, config, device, rank, world_size):
+    training, data = config["training"], config["data"]
+    seed = training["seed"]
+    size, channels = data["image_size"], config["model"]["in_channels"]
+    trains, vals = paired_fold(args.data_root / args.image_dir, args.data_root / args.mask_dir, args.splits, args.fold)
+    loader_seed = seed + rank * 1000
+    train_data = SegmentationPairs(trains, get_train_transforms(size, channels, loader_seed + 11), channels)
+    val_data = SegmentationPairs(vals, get_val_transforms(size, channels), channels)
+
+    sampler = None
+    if world_size > 1:
+        if len(train_data) < world_size:
+            raise ValueError("The training split must contain at least one sample per process.")
+        sampler = DistributedSampler(train_data, world_size, rank, seed=seed, drop_last=True)
+        val_data = Subset(val_data, range(rank, len(val_data), world_size))
+    workers = data["num_workers"] if args.workers is None else args.workers
+    kwargs = dict(
+        batch_size=training["batch_size"] if args.batch_size is None else args.batch_size,
+        num_workers=workers, pin_memory=device.type == "cuda", persistent_workers=workers > 0,
+        worker_init_fn=_seed_worker,
+    )
+    train = DataLoader(train_data, shuffle=sampler is None, sampler=sampler,
+                       generator=torch.Generator().manual_seed(loader_seed + 101), **kwargs)
+    val = DataLoader(val_data, generator=torch.Generator().manual_seed(loader_seed + 202), **kwargs)
+    return train, val, sampler

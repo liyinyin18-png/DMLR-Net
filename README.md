@@ -55,5 +55,5 @@ The shared configuration uses 256 × 256 RGB inputs and a per-process batch size
 | `nets/DUnet.py`, `nets/blocks/` | Global segmentation backbone and attention blocks |
 | `configs/` | Model and training settings |
 | `data/` | Paired image/mask loading and preprocessing |
-| `training/` | Segmentation and Dual-CAM loss functions |
-| `train.py`, `infer.py` | Standalone scripts |
+| `nets/dual_cam.py` | Grad-CAM and Layer-CAM maps |
+| `train.py`, `infer.py` | PyTorch training loop, losses, and inference |
