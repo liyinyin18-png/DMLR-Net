@@ -1,0 +1,66 @@
+# Shared by BUSI, CVC-ClinicDB and FUSeg2021. batch_size is per GPU.
+model:
+  backbone: DUNet
+  backbone_args:
+    base_channels: 64
+    bilinear: false
+    bottleneck_dense_layers: 3
+    bottleneck_growth_rate: 64
+    bottleneck_type: dense_attention
+    context_dense_layers: 3
+    context_growth_rate: 48
+    dense_context_decoder: true
+    dense_context_encoder: true
+    mbam_d_conv: 4
+    mbam_d_state: 16
+    mbam_expand: 2
+    use_decoder_mbam: true
+    use_encoder_mbam: true
+  deep_supervision: false
+  in_channels: 3
+  name: MaskPolishFramework
+  num_classes: 2
+  output_refinement:
+    allow_feature_gradients: true
+    crop_size: 128
+    enabled: true
+    hidden_channels: 32
+    instance_batch_size: 16
+    margin_ratio: 0.1
+    min_area: 16
+    name: FeatureGuidedMaskPolish
+    output_mode: direct_logits
+    overlap_mode: mean
+    threshold: 0.5
+    use_checkpoint: true
+data:
+  image_size:
+  - 256
+  - 256
+  num_workers: 4
+training:
+  seed: 42
+  num_epochs: 200
+  batch_size: 16
+  initial_lr: 0.0007
+  weight_decay: 0.0001
+  warmup_epochs: 15
+  eta_min: 1.0e-05
+  grad_clip: 12.0
+  loss_ce_weight: 0.5
+  min_delta: 0.0001
+  base_loss_alpha: 1.0
+  polish_loss_alpha: 1.0
+  polish_start_epoch: 50
+  cam_eps: 1.0e-06
+  cam_foreground_channel: 1
+  cam_targets:
+  - layer: adapter.model.up2.conv
+    weight: 0.15
+  - layer: adapter.model.up3.conv
+    weight: 0.3
+  - layer: adapter.model.up4.conv
+    weight: 0.55
+  cam_grad_weight: 0.5
+  cam_layer_weight: 0.5
+  cam_total_alpha: 0.1
